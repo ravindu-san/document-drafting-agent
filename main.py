@@ -3,39 +3,48 @@ from typing import TypedDict, Annotated, Sequence
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage, ToolMessage
 from langgraph.graph.message import add_messages
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.tools import tool
+from langchain_core.tools import tool, InjectedToolCallId
+from langgraph.types import Command
 from langgraph.graph import StateGraph, END
-from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt import ToolNode, InjectedState
+
 
 load_dotenv("../secretes/document_drafter.env")
 
-document_content = ""
 SAVE_SUCCESS_PREFIX = "Document saved successfully"
+
+# if 2 tools update the document same time use the new one
+def keep_latest(current: str, new: str) -> str:
+    return new 
 
 class AgentState(TypedDict):
     messages: Annotated[Sequence[BaseMessage], add_messages]
+    document: Annotated[str, keep_latest]
 
 @tool
-def update(content: str) -> str:
+def update(content: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
     """Updates the document with the given content."""
-    global document_content
-    document_content = content
-    return f"Document updated successfully! The current content is:\n{document_content}"
+    return Command(update={"document": content, "messages": [ToolMessage("Document updated successfully.", tool_call_id=tool_call_id)]})
 
 @tool
-def save(filename: str) -> str:
+def save(filename: str, state: Annotated[dict, InjectedState]) -> str:
     """Save the document to a text file.
     Args:
         filename (str): The text filename to save the document to.
     """
+
+    requested_tools = state["messages"][-1].tool_calls
+    for tool_call in requested_tools:
+        if tool_call['name'] == "update":
+            return "Not saved: the document was being updated at the same time. Call save again." 
+
     if not filename.endswith(".txt"):
         filename = f'{filename}.txt'
 
-    global document_content
-
     try:
+        document = state.get("document", "")
         with open(filename, "w", encoding="utf-8") as f:
-            f.write(document_content)
+            f.write(document)
         return f"{SAVE_SUCCESS_PREFIX} to {filename}."
     except Exception as e:
         return f"Failed to save document to {filename}. {str(e)}"
@@ -62,7 +71,7 @@ def build_graph(model, checkpointer=None):
         - If the user wants to save use the 'save' tool.
         - Make sure to show the current document state after modification.
         
-        The current document content is: {document_content}
+        The current document content is: {state.get("document", "")}
         """)
 
         all_messages = [system_prompt] + list(state["messages"])
@@ -92,6 +101,7 @@ def print_messages(messages):
 def run_document_agent(app):
     print("\n ===== DRAFTER ===== (type 'quit' to exit)")
     messages = []
+    document = ""
 
     while True:
         user_input = input("\nWhat do you want to do? : ").strip()
@@ -104,8 +114,9 @@ def run_document_agent(app):
         already_seen = len(messages)
 
         # One graph run = one user turn. The result holds the whole conversation.
-        result = app.invoke({"messages": messages})
+        result = app.invoke({"messages": messages, "document": document})
         messages = result["messages"]
+        document = result.get("document", "")
 
         print_messages(messages[already_seen:])
         print(f"\nAI: {messages[-1].text}")
