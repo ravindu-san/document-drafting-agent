@@ -7,7 +7,9 @@ from langchain_core.tools import tool, InjectedToolCallId
 from langgraph.types import Command
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode, InjectedState
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
+import argparse
+
 
 
 load_dotenv("../secretes/document_drafter.env")
@@ -127,5 +129,12 @@ def run_document_agent(app, thread_id="default"):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Draft documents with an AI assistant.")
+    parser.add_argument("--thread", default="default", help="name of the session to open")
+    args = parser.parse_args()
+
     model = ChatGoogleGenerativeAI(model='gemini-3.5-flash-lite')
-    run_document_agent(build_graph(model, InMemorySaver()))
+
+    with SqliteSaver.from_conn_string("drafter.sqlite") as checkpointer:
+        graph_app = build_graph(model, checkpointer=checkpointer)
+        run_document_agent(app=graph_app, thread_id=args.thread)
