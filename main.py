@@ -4,11 +4,12 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, System
 from langgraph.graph.message import add_messages
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.tools import tool, InjectedToolCallId
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode, InjectedState
 from langgraph.checkpoint.sqlite import SqliteSaver
 import argparse
+import os
 
 
 
@@ -29,6 +30,9 @@ def update(content: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> Co
     """Updates the document with the given content."""
     return Command(update={"document": content, "messages": [ToolMessage("Document updated successfully.", tool_call_id=tool_call_id)]})
 
+def with_txt(filename: str) -> str:
+    return filename if filename.endswith(".txt") else f"{filename}.txt"
+
 @tool
 def save(filename: str, state: Annotated[dict, InjectedState]) -> str:
     """Save the document to a text file.
@@ -36,16 +40,25 @@ def save(filename: str, state: Annotated[dict, InjectedState]) -> str:
         filename (str): The text filename to save the document to.
     """
 
-    requested_tools = state["messages"][-1].tool_calls
-    for tool_call in requested_tools:
-        if tool_call['name'] == "update":
-            return "Not saved: the document was being updated at the same time. Call save again." 
+    requested_tools = [tool_call["name"] for tool_call in state["messages"][-1].tool_calls]
+    if "update" in requested_tools:
+        return "Not saved: the document was being updated at the same time. Call save again."
+    if requested_tools.count("save") > 1:
+        return "Not saved: save one file at a time."
 
-    if not filename.endswith(".txt"):
-        filename = f'{filename}.txt'
+    filename = with_txt(filename)
+    document = state.get("document", "")
+
+    decision = interrupt({"filename": filename, "exists": os.path.exists(filename), "preview": document[:200]})
+
+    if decision["action"] == "rename":
+        filename = with_txt(decision["filename"])
+        if os.path.exists(filename):
+            return f"Not saved: {filename} already exists."
+    elif decision["action"] != "approve":
+        return "Not saved: the user cancelled."
 
     try:
-        document = state.get("document", "")
         with open(filename, "w", encoding="utf-8") as f:
             f.write(document)
         return f"{SAVE_SUCCESS_PREFIX} to {filename}."
@@ -112,6 +125,32 @@ def get_draft_versions(app, config):
     return versions
 
 
+def ask_approval(request):
+    """Show what is about to be saved and return the user's decision."""
+    print(f"\nSave to {request['filename']}?")
+    if request["exists"]:
+        print("WARNING: this file already exists and will be replaced.")
+    print(f"---\n{request['preview']}\n---")
+
+    while True:
+        choice = input("[a]pprove, [r]ename or [c]ancel: ").strip().lower()
+        if choice == "a":
+            return {"action": "approve"}
+        if choice == "c":
+            return {"action": "cancel"}
+        if choice == "r":
+            new_name = input("New filename: ").strip()
+            if new_name:
+                return {"action": "rename", "filename": new_name}
+
+
+def resolve_interrupts(app, config):
+    """Ask the user and continue the graph until it is no longer paused."""
+    while interrupts := app.get_state(config).interrupts:
+        decision = ask_approval(interrupts[0].value)
+        app.invoke(Command(resume=decision), config)
+
+
 def run_document_agent(app, thread_id="default"):
     config = {"configurable": {"thread_id": thread_id}}
     saved = app.get_state(config).values # for a new thread this is always {} 
@@ -120,6 +159,10 @@ def run_document_agent(app, thread_id="default"):
         print(f"Current document draft: {saved.get("document")}")
 
     print("\n ===== DRAFTER ===== (type 'quit' to exit)")
+
+    if app.get_state(config).interrupts:
+        resolve_interrupts(app, config)
+        print(f"\nAI: {app.get_state(config).values['messages'][-1].text}")
 
     while True:
         user_input = input("\nWhat do you want to do? : ").strip()
@@ -148,9 +191,9 @@ def run_document_agent(app, thread_id="default"):
             
         already_seen = len(app.get_state(config).values.get("messages", []))
 
-        # One graph run = one user turn. The result holds the whole conversation.
-        result = app.invoke({"messages": [HumanMessage(content=user_input)]}, config)
-        messages = result["messages"]
+        app.invoke({"messages": [HumanMessage(content=user_input)]}, config)
+        resolve_interrupts(app, config)
+        messages = app.get_state(config).values["messages"]
 
         print_messages(messages[already_seen:])
         print(f"\nAI: {messages[-1].text}")
