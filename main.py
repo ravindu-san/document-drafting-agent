@@ -100,6 +100,18 @@ def print_messages(messages):
             print(f"USING TOOLS: {[tc['name'] for tc in message.tool_calls]}")
 
 
+def get_draft_versions(app, config):
+    """return each version of the draft once, newest first"""
+    versions = []
+    for snapshot in app.get_state_history(config):
+        document = snapshot.values.get("document", "")
+
+        if document != "" and document not in versions:
+            versions.append(document)
+
+    return versions
+
+
 def run_document_agent(app, thread_id="default"):
     config = {"configurable": {"thread_id": thread_id}}
     saved = app.get_state(config).values # for a new thread this is always {} 
@@ -116,6 +128,24 @@ def run_document_agent(app, thread_id="default"):
         if not user_input:
             continue
 
+        if user_input == "/history":
+            draft_versions = get_draft_versions(app=app, config=config)
+            for i, draft in enumerate(draft_versions, start=1):
+                print(f"\n*** draft: {i} ***\n")
+                print(f"{draft}")
+            continue
+
+        if user_input == "/undo":
+            draft_versions = get_draft_versions(app=app, config=config)
+            if len(draft_versions) > 1:
+                previous_draft = draft_versions[1]
+                app.update_state(config, {"document": previous_draft, "messages": [AIMessage(content=f"The user ran /undo. This is now the current draft:\n\n{previous_draft}")]})
+                print(f"Restored the draft to: {previous_draft}")
+            else:
+                print("Nothing to undo.")
+
+            continue
+            
         already_seen = len(app.get_state(config).values.get("messages", []))
 
         # One graph run = one user turn. The result holds the whole conversation.
