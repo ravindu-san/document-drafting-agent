@@ -7,6 +7,7 @@ from langchain_core.tools import tool, InjectedToolCallId
 from langgraph.types import Command
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode, InjectedState
+from langgraph.checkpoint.memory import InMemorySaver
 
 
 load_dotenv("../secretes/document_drafter.env")
@@ -95,13 +96,16 @@ def print_messages(messages):
     for message in messages:
         if isinstance(message, AIMessage) and message.tool_calls:
             print(f"USING TOOLS: {[tc['name'] for tc in message.tool_calls]}")
-            # print(f"\nAI:  {message}\n")
 
 
-def run_document_agent(app):
+def run_document_agent(app, thread_id="default"):
+    config = {"configurable": {"thread_id": thread_id}}
+    saved = app.get_state(config).values # for a new thread this is always {} 
+
+    if saved.get("document"):
+        print(f"Current document draft: {saved.get("document")}")
+
     print("\n ===== DRAFTER ===== (type 'quit' to exit)")
-    messages = []
-    document = ""
 
     while True:
         user_input = input("\nWhat do you want to do? : ").strip()
@@ -110,13 +114,11 @@ def run_document_agent(app):
         if not user_input:
             continue
 
-        messages.append(HumanMessage(content=user_input))
-        already_seen = len(messages)
+        already_seen = len(app.get_state(config).values.get("messages", []))
 
         # One graph run = one user turn. The result holds the whole conversation.
-        result = app.invoke({"messages": messages, "document": document})
+        result = app.invoke({"messages": [HumanMessage(content=user_input)]}, config)
         messages = result["messages"]
-        document = result.get("document", "")
 
         print_messages(messages[already_seen:])
         print(f"\nAI: {messages[-1].text}")
@@ -126,4 +128,4 @@ def run_document_agent(app):
 
 if __name__ == "__main__":
     model = ChatGoogleGenerativeAI(model='gemini-3.5-flash-lite')
-    run_document_agent(build_graph(model))
+    run_document_agent(build_graph(model, InMemorySaver()))
